@@ -1,0 +1,14 @@
+# ============================================================================
+# MoodSync - Apple Silicon (M4 / arm64) Python Dependencies
+# ============================================================================
+# Note: DeepFace 0.0.103+ uses ONNX Runtime by default for pretrained emotion
+# inference, avoiding heavy TensorFlow installations and working natively on
+# Apple Silicon with Python 3.14.
+
+opencv-contrib-python>=5.0.0.93
+deepface>=0.0.103
+onnxruntime>=1.31.1
+numpy>=2.5.4
+pandas>=3.1.0
+pillow>=13.0.0
+werkzeug>=3.1.9

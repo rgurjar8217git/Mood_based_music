@@ -1,0 +1,1278 @@
+"""
+MoodSync - Complete Tkinter Desktop Application (app.py)
+========================================================
+This file connects all MoodSync modules into a responsive dark-mode Tkinter GUI:
+1. `FaceDetector` (`face_detector.py`) - Uses `song/haarcascade_frontalface_default.xml`
+   with grayscale + CLAHE preprocessing to detect faces in webcam frames.
+2. `EmotionDetector` (`emotion_detector.py`) - Uses DeepFace's pretrained ONNX
+   model on a background thread to estimate 7 facial expressions (`happy`,
+   `surprise`, `sad`, `angry`, `disgust`, `fear`, `neutral`).
+3. `MoodRecommender` (`recommender.py`) - Loads the actual records from
+   `song/song.csv`, maps the predicted expression to its CSV mood category,
+   supports manual selection of additional CSV categories (`Feel Alone / Lonely`
+   and `Motivational`), filters by `All`, `Hindi`, or `English`, and provides
+   external **YouTube Search** and **Spotify Search** buttons.
+
+Important Notes:
+- MoodSync estimates visible facial expressions, not verified internal emotions.
+- Clicking YouTube or Spotify buttons opens external search results in your web
+  browser; songs do not play directly inside MoodSync.
+"""
+
+# ============================================================================
+# SECTION 1: IMPORTS AND THEME CONFIGURATION CONSTANTS
+# ============================================================================
+
+import argparse
+import os
+import platform
+import sys
+import threading
+import tkinter as tk
+from tkinter import messagebox, ttk
+import webbrowser
+from typing import Any, Dict, List, Optional
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageTk
+
+from emotion_detector import EmotionDetector
+from face_detector import FaceDetector
+from recommender import (
+    ALL_CSV_MOOD_CATEGORIES,
+    EXPRESSION_TO_CSV_MOOD_MAP,
+    SUPPORTED_LANGUAGES,
+    MoodRecommender,
+)
+
+# Dark Theme Color Palette
+COLOR_BG_MAIN: str = "#0F111A"
+COLOR_BG_CARD: str = "#181B28"
+COLOR_BG_CARD_ALT: str = "#212536"
+COLOR_BORDER: str = "#2C324B"
+COLOR_TEXT_PRIMARY: str = "#F3F4F8"
+COLOR_TEXT_MUTED: str = "#9BA1B8"
+COLOR_ACCENT_BLUE: str = "#4F8CFF"
+COLOR_ACCENT_GREEN: str = "#22C55E"
+COLOR_ACCENT_RED: str = "#EF4444"
+COLOR_ACCENT_AMBER: str = "#F59E0B"
+
+EXPRESSION_HEX_COLORS: Dict[str, str] = {
+    "happy": "#FACC15",
+    "sad": "#38BDF8",
+    "angry": "#F87171",
+    "surprise": "#2DD4BF",
+    "fear": "#C084FC",
+    "disgust": "#4ADE80",
+    "neutral": "#94A3B8",
+}
+
+CAPTURE_FRAME_WIDTH: int = 1280
+CAPTURE_FRAME_HEIGHT: int = 720
+VIDEO_DISPLAY_WIDTH: int = 560
+VIDEO_DISPLAY_HEIGHT: int = 315
+UI_REFRESH_INTERVAL_MS: int = 30
+INFERENCE_FRAME_STRIDE: int = 2
+MAX_MISSED_FRAMES_GRACE: int = 1
+
+# Exact order of all 7 supported expressions displayed in the probability breakdown
+DISPLAY_EXPRESSION_ORDER: tuple[str, ...] = (
+    "happy",
+    "sad",
+    "angry",
+    "fear",
+    "surprise",
+    "disgust",
+    "neutral",
+)
+
+AUTO_MODE_LABEL: str = "Auto (From Facial Expression)"
+
+
+# ============================================================================
+# SECTION 2: MAIN TKINTER APPLICATION CLASS
+# ============================================================================
+
+class MoodSyncDesktopApp:
+    """
+    Complete Tkinter desktop interface connecting FaceDetector, EmotionDetector,
+    and the CSV-backed MoodRecommender.
+    """
+
+    def __init__(
+        self,
+        root: tk.Tk,
+        camera_index: int = 0,
+        suppress_dialogs: bool = False,
+    ) -> None:
+        self.root: tk.Tk = root
+        self.camera_index: int = camera_index
+        self.suppress_dialogs: bool = suppress_dialogs
+
+        self.root.title("MoodSync — Facial Expression & CSV Music Recommender")
+        self.root.geometry("1240x820")
+        self.root.minsize(1120, 740)
+        self.root.configure(bg=COLOR_BG_MAIN)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close_window)
+
+        # Initialize FaceDetector, EmotionDetector, and CSV MoodRecommender
+        self.face_detector: Optional[FaceDetector] = None
+        self.emotion_detector: Optional[EmotionDetector] = None
+        self.recommender: Optional[MoodRecommender] = None
+        self.initialization_error: str = ""
+
+        try:
+            self.face_detector = FaceDetector()
+            self.emotion_detector = EmotionDetector(smoothing_window_size=3)
+            self.recommender = MoodRecommender()
+        except Exception as module_error:
+            self.initialization_error = str(module_error)
+            print(f"[App Error] Module initialization warning: {module_error}")
+
+        # Webcam and threading state
+        self.video_capture: Optional[cv2.VideoCapture] = None
+        self.is_camera_running: bool = False
+        self.scheduled_loop_id: Optional[str] = None
+        self.frame_counter: int = 0
+        self.consecutive_missed_frames: int = 0
+        self.last_valid_face_box: Optional[Dict[str, Any]] = None
+        self.current_photo_image: Optional[ImageTk.PhotoImage] = None
+
+        # Thread synchronization & generation counter so old background inference
+        # results never overwrite newer results or reappear after no-face detection.
+        self.inference_lock: threading.Lock = threading.Lock()
+        self.is_inference_busy: bool = False
+        self.inference_generation: int = 0
+        self.latest_expression_data: Optional[Dict[str, Any]] = None
+
+        # Track live expression and last rendered recommendation state so Auto/Manual
+        # mode switches and expression transitions always stay synchronized.
+        self.displayed_expression: str = "neutral"
+        self.last_rendered_mode: str = ""
+        self.last_rendered_expression: str = ""
+        self.last_rendered_lang: str = ""
+
+        # Widgets for the 7-Expression Probability Breakdown
+        self.prob_bar_canvases: Dict[str, tk.Canvas] = {}
+        self.prob_bar_rects: Dict[str, int] = {}
+        self.prob_value_labels: Dict[str, tk.Label] = {}
+
+        # UI control variables for Language Filter ('All', 'Hindi', 'English')
+        # and Category Mode ('Auto (From Facial Expression)' or manual CSV categories
+        # including 'Feel Alone / Lonely' and 'Motivational').
+        self.language_var: tk.StringVar = tk.StringVar(value="All")
+        self.category_mode_var: tk.StringVar = tk.StringVar(value=AUTO_MODE_LABEL)
+
+        self._configure_dark_styles()
+        self._build_user_interface()
+
+        # Load initial recommendations from `song/song.csv`
+        self._refresh_recommendations()
+        self._render_placeholder_screen("Camera is Stopped — Click 'Start Camera' Below")
+
+    # ========================================================================
+    # SECTION 3: DARK THEME STYLING & UI CONSTRUCTION
+    # ========================================================================
+
+    def _configure_dark_styles(self) -> None:
+        self.style = ttk.Style(self.root)
+        self.style.theme_use("clam")
+
+        self.style.configure(
+            "Start.TButton",
+            background=COLOR_ACCENT_GREEN,
+            foreground="#081C0F",
+            font=("Helvetica", 12, "bold"),
+            padding=(16, 9),
+            borderwidth=0,
+        )
+        self.style.map(
+            "Start.TButton",
+            background=[("active", "#16A34A"), ("disabled", "#2A3042")],
+            foreground=[("disabled", "#6B7280")],
+        )
+
+        self.style.configure(
+            "Stop.TButton",
+            background=COLOR_ACCENT_RED,
+            foreground="#FFFFFF",
+            font=("Helvetica", 12, "bold"),
+            padding=(16, 9),
+            borderwidth=0,
+        )
+        self.style.map(
+            "Stop.TButton",
+            background=[("active", "#DC2626"), ("disabled", "#2A3042")],
+            foreground=[("disabled", "#6B7280")],
+        )
+
+        self.style.configure(
+            "YouTube.TButton",
+            background="#FF0033",
+            foreground="#FFFFFF",
+            font=("Helvetica", 10, "bold"),
+            padding=(9, 5),
+            borderwidth=0,
+        )
+        self.style.map("YouTube.TButton", background=[("active", "#CC0029")])
+
+        self.style.configure(
+            "Spotify.TButton",
+            background="#1DB954",
+            foreground="#061F0E",
+            font=("Helvetica", 10, "bold"),
+            padding=(9, 5),
+            borderwidth=0,
+        )
+        self.style.map("Spotify.TButton", background=[("active", "#179443")])
+
+        self.style.configure(
+            "Confidence.Horizontal.TProgressbar",
+            troughcolor=COLOR_BG_MAIN,
+            background=COLOR_ACCENT_BLUE,
+            thickness=14,
+            borderwidth=0,
+        )
+
+    def _build_user_interface(self) -> None:
+        # 1. TOP HEADER BAR
+        header_frame = tk.Frame(
+            self.root, bg=COLOR_BG_CARD, highlightthickness=1, highlightbackground=COLOR_BORDER
+        )
+        header_frame.pack(side=tk.TOP, fill=tk.X, padx=16, pady=(14, 8))
+
+        title_row = tk.Frame(header_frame, bg=COLOR_BG_CARD)
+        title_row.pack(fill=tk.X, padx=18, pady=(12, 2))
+
+        tk.Label(
+            title_row,
+            text="MoodSync",
+            font=("Helvetica", 22, "bold"),
+            fg=COLOR_TEXT_PRIMARY,
+            bg=COLOR_BG_CARD,
+        ).pack(side=tk.LEFT)
+
+        tk.Label(
+            title_row,
+            text="  Real-Time Facial Expression & CSV Music Recommender (OpenCV + DeepFace ONNX)",
+            font=("Helvetica", 13),
+            fg=COLOR_ACCENT_BLUE,
+            bg=COLOR_BG_CARD,
+        ).pack(side=tk.LEFT, padx=(6, 0), pady=(4, 0))
+
+        tk.Label(
+            header_frame,
+            text=(
+                "Detects faces via OpenCV Haar Cascade, estimates facial expressions with DeepFace ONNX, "
+                "and recommends songs from song.csv with external YouTube & Spotify search links. "
+                "(Note: Estimates visible facial expressions; links open in your external browser.)"
+            ),
+            font=("Helvetica", 11),
+            fg=COLOR_TEXT_MUTED,
+            bg=COLOR_BG_CARD,
+            anchor="w",
+            justify=tk.LEFT,
+        ).pack(fill=tk.X, padx=18, pady=(2, 12))
+
+        # MAIN TWO-COLUMN CONTENT AREA
+        main_content = tk.Frame(self.root, bg=COLOR_BG_MAIN)
+        main_content.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=16, pady=6)
+        main_content.columnconfigure(0, weight=5)
+        main_content.columnconfigure(1, weight=5)
+        main_content.rowconfigure(0, weight=1)
+
+        # LEFT COLUMN: Webcam Preview + Start/Stop Controls + Expression Metrics
+        left_panel = tk.Frame(
+            main_content,
+            bg=COLOR_BG_CARD,
+            highlightthickness=1,
+            highlightbackground=COLOR_BORDER,
+        )
+        left_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+
+        video_header = tk.Frame(left_panel, bg=COLOR_BG_CARD)
+        video_header.pack(fill=tk.X, padx=16, pady=(12, 6))
+
+        tk.Label(
+            video_header,
+            text="Live Webcam Feed (16:9 HD)",
+            font=("Helvetica", 14, "bold"),
+            fg=COLOR_TEXT_PRIMARY,
+            bg=COLOR_BG_CARD,
+        ).pack(side=tk.LEFT)
+
+        self.detection_status_label = tk.Label(
+            video_header,
+            text="● Camera Offline",
+            font=("Helvetica", 11, "bold"),
+            fg=COLOR_TEXT_MUTED,
+            bg=COLOR_BG_CARD,
+        )
+        self.detection_status_label.pack(side=tk.RIGHT)
+
+        self.video_display_label = tk.Label(
+            left_panel,
+            bg="#090A0F",
+            width=VIDEO_DISPLAY_WIDTH,
+            height=VIDEO_DISPLAY_HEIGHT,
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=COLOR_BORDER,
+        )
+        self.video_display_label.pack(padx=16, pady=4)
+
+        controls_row = tk.Frame(left_panel, bg=COLOR_BG_CARD)
+        controls_row.pack(fill=tk.X, padx=16, pady=(10, 10))
+
+        self.start_camera_button = ttk.Button(
+            controls_row,
+            text="▶  Start Camera",
+            style="Start.TButton",
+            command=self.start_camera,
+        )
+        self.start_camera_button.pack(side=tk.LEFT, padx=(0, 10))
+
+        self.stop_camera_button = ttk.Button(
+            controls_row,
+            text="■  Stop Camera",
+            style="Stop.TButton",
+            command=self.stop_camera,
+            state=tk.DISABLED,
+        )
+        self.stop_camera_button.pack(side=tk.LEFT)
+
+        # Predicted Facial Expression, Confidence, & All 7 Model Output Probabilities Card
+        metrics_card = tk.Frame(
+            left_panel,
+            bg=COLOR_BG_CARD_ALT,
+            highlightthickness=1,
+            highlightbackground=COLOR_BORDER,
+        )
+        metrics_card.pack(fill=tk.X, padx=16, pady=(2, 12))
+
+        metrics_top_row = tk.Frame(metrics_card, bg=COLOR_BG_CARD_ALT)
+        metrics_top_row.pack(fill=tk.X, padx=14, pady=(10, 4))
+
+        expr_col = tk.Frame(metrics_top_row, bg=COLOR_BG_CARD_ALT)
+        expr_col.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        tk.Label(
+            expr_col,
+            text="ESTIMATED EXPRESSION  →  MAPPED CSV MOOD",
+            font=("Helvetica", 10, "bold"),
+            fg=COLOR_TEXT_MUTED,
+            bg=COLOR_BG_CARD_ALT,
+            anchor="w",
+        ).pack(fill=tk.X)
+
+        self.expression_value_label = tk.Label(
+            expr_col,
+            text="Neutral  →  Calm / Relaxed",
+            font=("Helvetica", 16, "bold"),
+            fg=COLOR_TEXT_PRIMARY,
+            bg=COLOR_BG_CARD_ALT,
+            anchor="w",
+        )
+        self.expression_value_label.pack(fill=tk.X, pady=(2, 0))
+
+        conf_col = tk.Frame(metrics_top_row, bg=COLOR_BG_CARD_ALT)
+        conf_col.pack(side=tk.RIGHT)
+
+        tk.Label(
+            conf_col,
+            text="MODEL PROBABILITY",
+            font=("Helvetica", 10, "bold"),
+            fg=COLOR_TEXT_MUTED,
+            bg=COLOR_BG_CARD_ALT,
+            anchor="e",
+        ).pack(fill=tk.X)
+
+        self.confidence_value_label = tk.Label(
+            conf_col,
+            text="0.0%",
+            font=("Helvetica", 17, "bold"),
+            fg=COLOR_ACCENT_BLUE,
+            bg=COLOR_BG_CARD_ALT,
+            anchor="e",
+        )
+        self.confidence_value_label.pack(fill=tk.X, pady=(2, 0))
+
+        self.confidence_progressbar = ttk.Progressbar(
+            metrics_card,
+            style="Confidence.Horizontal.TProgressbar",
+            orient=tk.HORIZONTAL,
+            mode="determinate",
+            maximum=100.0,
+            value=0.0,
+        )
+        self.confidence_progressbar.pack(fill=tk.X, padx=14, pady=(2, 6))
+
+        # 7-Expression Model Output Probabilities Breakdown
+        tk.Label(
+            metrics_card,
+            text="ALL 7 MODEL OUTPUT PROBABILITIES (Visual Estimate — Not Proof of Actual Mood):",
+            font=("Helvetica", 9, "bold"),
+            fg=COLOR_TEXT_MUTED,
+            bg=COLOR_BG_CARD_ALT,
+            anchor="w",
+        ).pack(fill=tk.X, padx=14, pady=(2, 4))
+
+        probs_grid = tk.Frame(metrics_card, bg=COLOR_BG_CARD_ALT)
+        probs_grid.pack(fill=tk.X, padx=14, pady=(0, 10))
+
+        for expr_key in DISPLAY_EXPRESSION_ORDER:
+            row_f = tk.Frame(probs_grid, bg=COLOR_BG_CARD_ALT)
+            row_f.pack(fill=tk.X, pady=1)
+
+            expr_color = EXPRESSION_HEX_COLORS.get(expr_key, COLOR_TEXT_PRIMARY)
+            tk.Label(
+                row_f,
+                text=expr_key.capitalize(),
+                width=9,
+                anchor="w",
+                font=("Helvetica", 10, "bold"),
+                fg=expr_color,
+                bg=COLOR_BG_CARD_ALT,
+            ).pack(side=tk.LEFT)
+
+            bar_canvas = tk.Canvas(
+                row_f,
+                height=10,
+                bg=COLOR_BG_MAIN,
+                bd=0,
+                highlightthickness=0,
+            )
+            bar_canvas.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8)
+            rect_id = bar_canvas.create_rectangle(
+                0, 0, 0, 10, fill=expr_color, width=0
+            )
+
+            pct_lbl = tk.Label(
+                row_f,
+                text="0.0%",
+                width=7,
+                anchor="e",
+                font=("Helvetica", 10),
+                fg=COLOR_TEXT_PRIMARY,
+                bg=COLOR_BG_CARD_ALT,
+            )
+            pct_lbl.pack(side=tk.RIGHT)
+
+            self.prob_bar_canvases[expr_key] = bar_canvas
+            self.prob_bar_rects[expr_key] = rect_id
+            self.prob_value_labels[expr_key] = pct_lbl
+
+        # RIGHT COLUMN: CSV Song Recommendations + Manual Category & Language Controls
+        right_panel = tk.Frame(
+            main_content,
+            bg=COLOR_BG_CARD,
+            highlightthickness=1,
+            highlightbackground=COLOR_BORDER,
+        )
+        right_panel.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+
+        rec_header = tk.Frame(right_panel, bg=COLOR_BG_CARD)
+        rec_header.pack(fill=tk.X, padx=18, pady=(14, 4))
+
+        tk.Label(
+            rec_header,
+            text="Recommended Songs (from song.csv)",
+            font=("Helvetica", 15, "bold"),
+            fg=COLOR_TEXT_PRIMARY,
+            bg=COLOR_BG_CARD,
+        ).pack(side=tk.LEFT)
+
+        # Category Selection Row: allows 'Auto (From Facial Expression)' OR manual
+        # selection of 'Feel Alone / Lonely', 'Motivational', or any CSV category
+        category_row = tk.Frame(right_panel, bg=COLOR_BG_CARD)
+        category_row.pack(fill=tk.X, padx=18, pady=(6, 4))
+
+        tk.Label(
+            category_row,
+            text="Mood Category:",
+            font=("Helvetica", 11, "bold"),
+            fg=COLOR_TEXT_MUTED,
+            bg=COLOR_BG_CARD,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        available_csv_moods = (
+            self.recommender.available_moods
+            if self.recommender is not None
+            else list(ALL_CSV_MOOD_CATEGORIES)
+        )
+        dropdown_options = [AUTO_MODE_LABEL] + available_csv_moods
+
+        self.category_selector = ttk.Combobox(
+            category_row,
+            textvariable=self.category_mode_var,
+            values=dropdown_options,
+            state="readonly",
+            width=28,
+        )
+        self.category_selector.pack(side=tk.LEFT)
+        self.category_selector.bind(
+            "<<ComboboxSelected>>", lambda _e: self._on_mode_or_filter_changed()
+        )
+
+        # Language Filter Row ('All', 'Hindi', 'English')
+        lang_filter_row = tk.Frame(right_panel, bg=COLOR_BG_CARD)
+        lang_filter_row.pack(fill=tk.X, padx=18, pady=(4, 6))
+
+        tk.Label(
+            lang_filter_row,
+            text="Language Filter:",
+            font=("Helvetica", 11, "bold"),
+            fg=COLOR_TEXT_MUTED,
+            bg=COLOR_BG_CARD,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        for lang_option in SUPPORTED_LANGUAGES:
+            rb = tk.Radiobutton(
+                lang_filter_row,
+                text=lang_option,
+                variable=self.language_var,
+                value=lang_option,
+                command=self._on_mode_or_filter_changed,
+                bg=COLOR_BG_CARD,
+                fg=COLOR_TEXT_PRIMARY,
+                selectcolor=COLOR_BG_CARD_ALT,
+                activebackground=COLOR_BG_CARD,
+                activeforeground=COLOR_ACCENT_BLUE,
+                font=("Helvetica", 11),
+            )
+            rb.pack(side=tk.LEFT, padx=4)
+
+        # Debugging Line: Detected Expression → Mapped Mood Category → Matching Songs Count
+        debug_banner = tk.Frame(
+            right_panel,
+            bg=COLOR_BG_CARD_ALT,
+            highlightthickness=1,
+            highlightbackground=COLOR_BORDER,
+        )
+        debug_banner.pack(fill=tk.X, padx=18, pady=(4, 6))
+
+        self.debug_trace_label = tk.Label(
+            debug_banner,
+            text="Detected Expression: Neutral  →  Mapped Mood Category: Calm / Relaxed  →  Matching Songs Count: 4",
+            font=("Helvetica", 10, "bold"),
+            fg=COLOR_ACCENT_GREEN,
+            bg=COLOR_BG_CARD_ALT,
+            anchor="w",
+            justify=tk.LEFT,
+            wraplength=500,
+            padx=10,
+            pady=6,
+        )
+        self.debug_trace_label.pack(fill=tk.X)
+
+        # Active CSV Mood & Description Banner
+        self.vibe_category_label = tk.Label(
+            right_panel,
+            text="CSV Category: Calm / Relaxed",
+            font=("Helvetica", 12, "bold"),
+            fg=COLOR_ACCENT_BLUE,
+            bg=COLOR_BG_CARD,
+            anchor="w",
+        )
+        self.vibe_category_label.pack(fill=tk.X, padx=18, pady=(2, 2))
+
+        self.vibe_description_label = tk.Label(
+            right_panel,
+            text="",
+            font=("Helvetica", 10),
+            fg=COLOR_TEXT_MUTED,
+            bg=COLOR_BG_CARD,
+            anchor="w",
+            wraplength=490,
+            justify=tk.LEFT,
+        )
+        self.vibe_description_label.pack(fill=tk.X, padx=18, pady=(0, 6))
+
+        # Scrollable Song Recommendation Container (Canvas + Scrollbar)
+        scroll_wrapper = tk.Frame(right_panel, bg=COLOR_BG_CARD)
+        scroll_wrapper.pack(fill=tk.BOTH, expand=True, padx=18, pady=(2, 14))
+
+        self.songs_canvas = tk.Canvas(
+            scroll_wrapper,
+            bg=COLOR_BG_CARD,
+            bd=0,
+            highlightthickness=0,
+        )
+        self.songs_scrollbar = ttk.Scrollbar(
+            scroll_wrapper,
+            orient=tk.VERTICAL,
+            command=self.songs_canvas.yview,
+        )
+        self.songs_list_container = tk.Frame(self.songs_canvas, bg=COLOR_BG_CARD)
+
+        self.songs_canvas_window = self.songs_canvas.create_window(
+            (0, 0), window=self.songs_list_container, anchor="nw"
+        )
+        self.songs_canvas.configure(yscrollcommand=self.songs_scrollbar.set)
+
+        self.songs_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.songs_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        # Keep the scrollable region and inner frame width synchronized on resize
+        self.songs_list_container.bind(
+            "<Configure>",
+            lambda _e: self.songs_canvas.configure(
+                scrollregion=self.songs_canvas.bbox("all")
+            ),
+        )
+        self.songs_canvas.bind(
+            "<Configure>",
+            lambda event: self.songs_canvas.itemconfigure(
+                self.songs_canvas_window, width=event.width
+            ),
+        )
+
+    # Updates the 7 expression probability bars in the UI.
+    def _update_probability_breakdown(
+        self, scores_dict: Optional[Dict[str, float]]
+    ) -> None:
+        """
+        Update the horizontal bars and percentage text for all 7 expressions:
+        Happy, Sad, Angry, Fear, Surprise, Disgust, and Neutral.
+        """
+        for expr_key in DISPLAY_EXPRESSION_ORDER:
+            prob_val = (
+                float(scores_dict.get(expr_key, 0.0))
+                if scores_dict is not None
+                else 0.0
+            )
+            prob_val = max(0.0, min(100.0, prob_val))
+
+            canvas = self.prob_bar_canvases.get(expr_key)
+            rect_id = self.prob_bar_rects.get(expr_key)
+            lbl = self.prob_value_labels.get(expr_key)
+
+            if canvas is not None and rect_id is not None:
+                c_width = max(1, canvas.winfo_width())
+                if c_width <= 1:
+                    c_width = 260
+                fill_w = int(round((prob_val / 100.0) * c_width))
+                canvas.coords(rect_id, 0, 0, fill_w, 10)
+
+            if lbl is not None:
+                lbl.configure(text=f"{prob_val:5.1f}%")
+
+    # ========================================================================
+    # SECTION 4: WEBCAM START / STOP & RESOURCE CLEANUP
+    # ========================================================================
+
+    def start_camera(self) -> None:
+        if self.is_camera_running:
+            return
+
+        if self.face_detector is None:
+            self._report_error(
+                "Initialization Error",
+                f"FaceDetector failed to load:\n{self.initialization_error}",
+            )
+            return
+
+        try:
+            if platform.system() == "Darwin":
+                capture = cv2.VideoCapture(self.camera_index, cv2.CAP_AVFOUNDATION)
+            else:
+                capture = cv2.VideoCapture(self.camera_index)
+
+            if not capture.isOpened():
+                self._report_error(
+                    "Camera Access Error",
+                    f"Could not open webcam at index {self.camera_index}.",
+                )
+                return
+
+            capture.set(cv2.CAP_PROP_FRAME_WIDTH, CAPTURE_FRAME_WIDTH)
+            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, CAPTURE_FRAME_HEIGHT)
+
+            initial_frame: Optional[np.ndarray] = None
+            for _ in range(3):
+                read_ok, frame = capture.read()
+                if read_ok and frame is not None and frame.size > 0 and frame.ndim == 3:
+                    initial_frame = frame
+
+            if initial_frame is None:
+                capture.release()
+                self._report_error(
+                    "Camera Read Error",
+                    "Webcam opened, but returned empty frames.",
+                )
+                return
+
+            with self.inference_lock:
+                self.inference_generation += 1
+                self.latest_expression_data = None
+                self.is_inference_busy = False
+
+            if self.emotion_detector is not None:
+                self.emotion_detector.clear_smoothing_history()
+            if self.face_detector is not None:
+                self.face_detector.reset_tracking()
+
+            self.video_capture = capture
+            self.is_camera_running = True
+            self.frame_counter = 0
+            self.consecutive_missed_frames = 0
+            self.last_valid_face_box = None
+
+            self.start_camera_button.configure(state=tk.DISABLED)
+            self.stop_camera_button.configure(state=tk.NORMAL)
+            self.detection_status_label.configure(
+                text="● Scanning for face...", fg=COLOR_ACCENT_BLUE
+            )
+
+            self._update_video_loop()
+
+        except Exception as start_error:
+            self._report_error(
+                "Camera Startup Error",
+                f"Unexpected error starting the camera:\n{start_error}",
+            )
+
+    def stop_camera(self) -> None:
+        self.is_camera_running = False
+
+        # Invalidate any in-flight background inference results immediately
+        with self.inference_lock:
+            self.inference_generation += 1
+            self.latest_expression_data = None
+            self.is_inference_busy = False
+
+        if self.scheduled_loop_id is not None:
+            try:
+                self.root.after_cancel(self.scheduled_loop_id)
+            except Exception:
+                pass
+            self.scheduled_loop_id = None
+
+        if self.video_capture is not None:
+            try:
+                if self.video_capture.isOpened():
+                    self.video_capture.release()
+            except Exception as release_error:
+                print(f"[Cleanup Warning] Error releasing webcam: {release_error}")
+            self.video_capture = None
+
+        if self.emotion_detector is not None:
+            self.emotion_detector.clear_smoothing_history()
+        if self.face_detector is not None:
+            self.face_detector.reset_tracking()
+
+        self.last_valid_face_box = None
+        self.consecutive_missed_frames = 0
+
+        self.start_camera_button.configure(state=tk.NORMAL)
+        self.stop_camera_button.configure(state=tk.DISABLED)
+        self.detection_status_label.configure(
+            text="● Camera Stopped", fg=COLOR_TEXT_MUTED
+        )
+        self.confidence_value_label.configure(text="0.0%", fg=COLOR_TEXT_MUTED)
+        self.confidence_progressbar["value"] = 0.0
+        self._update_probability_breakdown(None)
+
+        self._render_placeholder_screen("Camera is Stopped — Click 'Start Camera' Below")
+
+    def on_close_window(self) -> None:
+        self.stop_camera()
+        self.root.destroy()
+
+    def _report_error(self, title: str, message: str) -> None:
+        print(f"[{title}] {message}")
+        if not self.suppress_dialogs:
+            messagebox.showerror(title, message)
+
+    # ========================================================================
+    # SECTION 5: LIVE VIDEO LOOP & BACKGROUND EMOTION INFERENCE
+    # ========================================================================
+
+    def _update_video_loop(self) -> None:
+        if not self.is_camera_running or self.video_capture is None:
+            return
+
+        frame_ok, raw_bgr_frame = self.video_capture.read()
+        if (
+            not frame_ok
+            or raw_bgr_frame is None
+            or raw_bgr_frame.size == 0
+            or raw_bgr_frame.ndim != 3
+        ):
+            self.scheduled_loop_id = self.root.after(
+                UI_REFRESH_INTERVAL_MS, self._update_video_loop
+            )
+            return
+
+        self.frame_counter += 1
+        mirrored_bgr: np.ndarray = cv2.flip(raw_bgr_frame, 1)
+
+        # Detect faces every 2nd frame for smooth performance, reusing the cached
+        # bounding box on alternating frames.
+        if self.face_detector is not None:
+            if self.frame_counter == 1 or self.frame_counter % 2 == 0:
+                detected_faces = self.face_detector.detect_faces(
+                    mirrored_bgr, detection_scale=0.5
+                )
+                self.face_detector.cached_faces = detected_faces
+            else:
+                detected_faces = self.face_detector.cached_faces
+        else:
+            detected_faces = []
+
+        primary_face_box: Optional[Dict[str, Any]] = None
+        if detected_faces:
+            self.consecutive_missed_frames = 0
+            primary_face_box = detected_faces[0]
+            self.last_valid_face_box = primary_face_box
+        else:
+            self.consecutive_missed_frames += 1
+            if (
+                self.consecutive_missed_frames <= MAX_MISSED_FRAMES_GRACE
+                and self.last_valid_face_box is not None
+            ):
+                primary_face_box = self.last_valid_face_box
+
+        if primary_face_box is not None:
+            self.detection_status_label.configure(
+                text=f"● Face detected ({max(1, len(detected_faces))} visible)",
+                fg=COLOR_ACCENT_GREEN,
+            )
+
+            # Crop the exact Haar Cascade face box (0% outer padding) BEFORE drawing
+            # the bounding box on `mirrored_bgr`.
+            if (
+                detected_faces
+                and (
+                    self.frame_counter == 1
+                    or self.frame_counter % INFERENCE_FRAME_STRIDE == 0
+                )
+                and not self.is_inference_busy
+            ):
+                clean_face_crop = FaceDetector.crop_face_region(
+                    bgr_frame=mirrored_bgr,
+                    face_box=primary_face_box,
+                    padding_ratio=0.0,
+                )
+                if clean_face_crop is not None:
+                    self._dispatch_background_inference(clean_face_crop)
+
+            with self.inference_lock:
+                active_expr_data = self.latest_expression_data
+
+            if active_expr_data is not None:
+                smoothed_expr: str = active_expr_data["smoothed_expression"]
+                smoothed_conf: float = active_expr_data["smoothed_confidence"]
+                all_probs: Dict[str, float] = active_expr_data.get("all_scores", {})
+                mapped_csv_mood: str = EXPRESSION_TO_CSV_MOOD_MAP.get(
+                    smoothed_expr, "Calm / Relaxed"
+                )
+                box_color_bgr = EmotionDetector.get_expression_color(smoothed_expr)
+                box_label = f"{smoothed_expr.capitalize()} ({smoothed_conf:.0f}%)"
+
+                expr_hex = EXPRESSION_HEX_COLORS.get(smoothed_expr, COLOR_TEXT_PRIMARY)
+                self.expression_value_label.configure(
+                    text=f"{smoothed_expr.capitalize()}  →  {mapped_csv_mood}",
+                    fg=expr_hex,
+                )
+                self.confidence_value_label.configure(
+                    text=f"{smoothed_conf:.1f}%", fg=expr_hex
+                )
+                self.confidence_progressbar["value"] = smoothed_conf
+
+                # Update all 7 model output probabilities in real time
+                self._update_probability_breakdown(all_probs)
+
+                # Keep displayed_expression updated and ensure song recommendations
+                # refresh immediately whenever in Auto mode and out of sync
+                self.displayed_expression = smoothed_expr
+                if self.category_mode_var.get() == AUTO_MODE_LABEL:
+                    if (
+                        self.last_rendered_mode != AUTO_MODE_LABEL
+                        or self.last_rendered_expression != smoothed_expr
+                        or self.last_rendered_lang != self.language_var.get()
+                    ):
+                        self._refresh_recommendations()
+            else:
+                box_color_bgr = (0, 225, 110)
+                box_label = "Analyzing expression..."
+
+            FaceDetector.draw_face_box(
+                bgr_frame=mirrored_bgr,
+                face_box=primary_face_box,
+                label_text=box_label,
+                box_color_bgr=box_color_bgr,
+            )
+            for idx, extra_box in enumerate(detected_faces[1:], start=2):
+                FaceDetector.draw_face_box(
+                    bgr_frame=mirrored_bgr,
+                    face_box=extra_box,
+                    label_text=f"Face #{idx}",
+                    box_color_bgr=(255, 200, 0),
+                )
+
+        else:
+            # Immediately invalidate any in-flight worker thread and clear stale state
+            with self.inference_lock:
+                self.inference_generation += 1
+                self.latest_expression_data = None
+            if self.emotion_detector is not None:
+                self.emotion_detector.clear_smoothing_history()
+            if self.face_detector is not None:
+                self.face_detector.reset_tracking()
+            self.last_valid_face_box = None
+
+            self.detection_status_label.configure(
+                text="● No face detected", fg=COLOR_ACCENT_AMBER
+            )
+            self.expression_value_label.configure(
+                text="No face detected", fg=COLOR_ACCENT_AMBER
+            )
+            self.confidence_value_label.configure(text="0.0%", fg=COLOR_TEXT_MUTED)
+            self.confidence_progressbar["value"] = 0.0
+            self._update_probability_breakdown(None)
+
+            fh, fw = mirrored_bgr.shape[:2]
+            banner_msg = "No face detected - Please face the camera"
+            (tw, th), _ = cv2.getTextSize(
+                banner_msg, cv2.FONT_HERSHEY_SIMPLEX, 0.75, 2
+            )
+            bx1 = max(10, (fw - tw) // 2 - 20)
+            by1 = fh - 80
+            bx2 = min(fw - 10, bx1 + tw + 40)
+            by2 = by1 + th + 24
+            cv2.rectangle(
+                mirrored_bgr, (bx1, by1), (bx2, by2), (24, 24, 34), thickness=cv2.FILLED
+            )
+            cv2.rectangle(
+                mirrored_bgr, (bx1, by1), (bx2, by2), (0, 175, 255), thickness=2
+            )
+            cv2.putText(
+                mirrored_bgr,
+                banner_msg,
+                (bx1 + 20, by2 - 11),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.75,
+                (0, 185, 255),
+                2,
+                lineType=cv2.LINE_AA,
+            )
+
+        self._display_bgr_frame_on_canvas(mirrored_bgr)
+
+        if self.is_camera_running:
+            self.scheduled_loop_id = self.root.after(
+                UI_REFRESH_INTERVAL_MS, self._update_video_loop
+            )
+
+    def _dispatch_background_inference(self, cropped_face_bgr: np.ndarray) -> None:
+        if self.emotion_detector is None or not self.emotion_detector.model_ready:
+            return
+
+        with self.inference_lock:
+            self.is_inference_busy = True
+            self.inference_generation += 1
+            worker_generation = self.inference_generation
+
+        def _inference_worker(expected_gen: int) -> None:
+            try:
+                # Run raw inference first without mutating the smoothing window;
+                # only commit to smoothing if this frame's generation is still current!
+                raw_pred = self.emotion_detector.recognize_expression(
+                    cropped_face_bgr, update_smoothing=False
+                )
+                if raw_pred is not None:
+                    with self.inference_lock:
+                        if (
+                            self.is_camera_running
+                            and expected_gen == self.inference_generation
+                        ):
+                            smoothed_expr, smoothed_conf, smoothed_scores = (
+                                self.emotion_detector._compute_smoothed_prediction(
+                                    latest_expression=raw_pred["raw_expression"],
+                                    latest_scores=raw_pred["all_scores"],
+                                )
+                            )
+                            raw_pred["smoothed_expression"] = smoothed_expr
+                            raw_pred["smoothed_confidence"] = smoothed_conf
+                            raw_pred["smoothed_scores"] = smoothed_scores
+                            self.latest_expression_data = raw_pred
+            except Exception as worker_error:
+                print(f"[Worker Warning] Background inference error: {worker_error}")
+            finally:
+                with self.inference_lock:
+                    self.is_inference_busy = False
+
+        worker_thread = threading.Thread(
+            target=_inference_worker, args=(worker_generation,), daemon=True
+        )
+        worker_thread.start()
+
+    # ========================================================================
+    # SECTION 6: CSV RECOMMENDATION REFRESH & EXTERNAL SEARCH LINKS
+    # ========================================================================
+
+    def _on_mode_or_filter_changed(self) -> None:
+        """
+        Handle user changes to either the Mood Category combobox (Auto vs Manual)
+        or the Language Filter radio buttons ('All', 'Hindi', 'English').
+        """
+        self._refresh_recommendations()
+
+    def _switch_language_filter(self, new_lang: str) -> None:
+        """
+        Switch the active language filter when the user clicks one of the explicit
+        filter-switch buttons ('Switch to All' or 'Switch to Hindi').
+        """
+        self.language_var.set(new_lang)
+        self._refresh_recommendations()
+
+    def _refresh_recommendations(self) -> None:
+        """
+        Query `MoodRecommender` using either the active predicted facial expression
+        (in Auto mode) or the manually selected CSV category ('Feel Alone / Lonely',
+        'Motivational', etc.) and the selected language filter ('All', 'Hindi', 'English').
+        """
+        if self.recommender is None:
+            return
+
+        selected_mode = self.category_mode_var.get()
+        selected_lang = self.language_var.get()
+        active_expr = self.displayed_expression or "neutral"
+
+        if selected_mode == AUTO_MODE_LABEL:
+            bundle = self.recommender.recommend_songs(
+                expression=active_expr,
+                language_filter=selected_lang,
+            )
+            self.last_rendered_expression = active_expr
+        else:
+            bundle = self.recommender.recommend_by_category(
+                mood_category=selected_mode,
+                language_filter=selected_lang,
+            )
+            self.last_rendered_expression = selected_mode
+
+        self.last_rendered_mode = selected_mode
+        self.last_rendered_lang = selected_lang
+        self._update_song_cards(bundle)
+
+    def _update_song_cards(self, recommendation_bundle: Dict[str, Any]) -> None:
+        """
+        Render song cards displaying `title` (`song_name`), `artist`, `language`,
+        `mood`, optional `context`, and external YouTube/Spotify search buttons.
+        """
+        cat_name = recommendation_bundle.get("category_name", "")
+        source_label = recommendation_bundle.get("source_label", "")
+        cat_desc = recommendation_bundle.get("description", "")
+        debug_trace = recommendation_bundle.get("debug_trace", "")
+        songs_list: List[Dict[str, str]] = recommendation_bundle.get("songs", [])
+
+        if debug_trace:
+            self.debug_trace_label.configure(text=debug_trace)
+
+        self.vibe_category_label.configure(
+            text=f"CSV Category: {cat_name}   ({source_label})"
+        )
+        self.vibe_description_label.configure(text=cat_desc)
+
+        for existing_widget in self.songs_list_container.winfo_children():
+            existing_widget.destroy()
+
+        # Reset scroll position to the top when recommendations change
+        self.songs_canvas.yview_moveto(0.0)
+
+        if not songs_list:
+            empty_box = tk.Frame(
+                self.songs_list_container,
+                bg=COLOR_BG_CARD_ALT,
+                highlightthickness=1,
+                highlightbackground=COLOR_ACCENT_AMBER,
+            )
+            empty_box.pack(fill=tk.X, pady=10, padx=4, ipady=10)
+
+            tk.Label(
+                empty_box,
+                text=(
+                    cat_desc
+                    or f"No {self.language_var.get()} songs are available in song.csv for '{cat_name}'."
+                ),
+                font=("Helvetica", 11, "bold"),
+                fg=COLOR_ACCENT_AMBER,
+                bg=COLOR_BG_CARD_ALT,
+                wraplength=460,
+                justify=tk.LEFT,
+                padx=14,
+                pady=8,
+            ).pack(fill=tk.X)
+
+            # Provide explicit buttons to switch to All or Hindi rather than
+            # silently changing the user's selected language filter.
+            switch_btn_row = tk.Frame(empty_box, bg=COLOR_BG_CARD_ALT)
+            switch_btn_row.pack(fill=tk.X, padx=14, pady=(4, 8))
+
+            ttk.Button(
+                switch_btn_row,
+                text="Switch Filter to All",
+                style="Start.TButton",
+                command=lambda: self._switch_language_filter("All"),
+            ).pack(side=tk.LEFT, padx=(0, 10))
+
+            ttk.Button(
+                switch_btn_row,
+                text="Switch Filter to Hindi",
+                style="Spotify.TButton",
+                command=lambda: self._switch_language_filter("Hindi"),
+            ).pack(side=tk.LEFT)
+            return
+
+        for song in songs_list:
+            card = tk.Frame(
+                self.songs_list_container,
+                bg=COLOR_BG_CARD_ALT,
+                highlightthickness=1,
+                highlightbackground=COLOR_BORDER,
+            )
+            card.pack(fill=tk.X, pady=4, ipady=4)
+
+            info_col = tk.Frame(card, bg=COLOR_BG_CARD_ALT)
+            info_col.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=12, pady=4)
+
+            # Display Song Title, Language, Mood, and optional Context if present in CSV
+            context_suffix = (
+                f"  •  Context: {song['context']}" if song.get("context") else ""
+            )
+            title_line = f"{song['title']}   •   [{song['language']}]{context_suffix}"
+            tk.Label(
+                info_col,
+                text=title_line,
+                font=("Helvetica", 12, "bold"),
+                fg=COLOR_TEXT_PRIMARY,
+                bg=COLOR_BG_CARD_ALT,
+                anchor="w",
+            ).pack(fill=tk.X)
+
+            tk.Label(
+                info_col,
+                text=f"Artist: {song['artist']}   |   Mood: {song['mood']}",
+                font=("Helvetica", 10),
+                fg=COLOR_TEXT_MUTED,
+                bg=COLOR_BG_CARD_ALT,
+                anchor="w",
+            ).pack(fill=tk.X)
+
+            # External Search Link Buttons (opens in web browser)
+            btn_frame = tk.Frame(card, bg=COLOR_BG_CARD_ALT)
+            btn_frame.pack(side=tk.RIGHT, padx=10, pady=6)
+
+            yt_url = song["youtube_url"]
+            sp_url = song["spotify_url"]
+
+            ttk.Button(
+                btn_frame,
+                text="YouTube ↗",
+                style="YouTube.TButton",
+                command=lambda u=yt_url: MoodRecommender.open_external_search_link(u),
+            ).pack(side=tk.LEFT, padx=(0, 6))
+
+            ttk.Button(
+                btn_frame,
+                text="Spotify ↗",
+                style="Spotify.TButton",
+                command=lambda u=sp_url: MoodRecommender.open_external_search_link(u),
+            ).pack(side=tk.LEFT)
+
+    def _display_bgr_frame_on_canvas(self, bgr_frame: np.ndarray) -> None:
+        src_h, src_w = bgr_frame.shape[:2]
+        scale = min(
+            VIDEO_DISPLAY_WIDTH / float(src_w),
+            VIDEO_DISPLAY_HEIGHT / float(src_h),
+        )
+        new_w = max(1, int(round(src_w * scale)))
+        new_h = max(1, int(round(src_h * scale)))
+
+        resized_bgr = cv2.resize(
+            bgr_frame, (new_w, new_h), interpolation=cv2.INTER_AREA
+        )
+        rgb_frame = cv2.cvtColor(resized_bgr, cv2.COLOR_BGR2RGB)
+
+        if new_w != VIDEO_DISPLAY_WIDTH or new_h != VIDEO_DISPLAY_HEIGHT:
+            canvas_rgb = np.zeros(
+                (VIDEO_DISPLAY_HEIGHT, VIDEO_DISPLAY_WIDTH, 3), dtype=np.uint8
+            )
+            y_off = (VIDEO_DISPLAY_HEIGHT - new_h) // 2
+            x_off = (VIDEO_DISPLAY_WIDTH - new_w) // 2
+            canvas_rgb[y_off : y_off + new_h, x_off : x_off + new_w] = rgb_frame
+            rgb_frame = canvas_rgb
+
+        pil_image = Image.fromarray(rgb_frame)
+        self.current_photo_image = ImageTk.PhotoImage(image=pil_image)
+        self.video_display_label.configure(image=self.current_photo_image)
+
+    def _render_placeholder_screen(self, message_text: str) -> None:
+        placeholder_img = Image.new(
+            "RGB", (VIDEO_DISPLAY_WIDTH, VIDEO_DISPLAY_HEIGHT), color=(14, 16, 24)
+        )
+        draw = ImageDraw.Draw(placeholder_img)
+        draw.rectangle(
+            [20, 20, VIDEO_DISPLAY_WIDTH - 20, VIDEO_DISPLAY_HEIGHT - 20],
+            outline=(45, 52, 75),
+            width=2,
+        )
+        draw.text(
+            (VIDEO_DISPLAY_WIDTH // 2, VIDEO_DISPLAY_HEIGHT // 2),
+            message_text,
+            fill=(165, 175, 205),
+            anchor="mm",
+        )
+        self.current_photo_image = ImageTk.PhotoImage(image=placeholder_img)
+        self.video_display_label.configure(image=self.current_photo_image)
+
+
+# ============================================================================
+# SECTION 7: CLI ENTRY POINT
+# ============================================================================
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="MoodSync - Facial Expression & CSV Music Recommender"
+    )
+    parser.add_argument("--camera", type=int, default=0, help="Webcam device index")
+    parser.add_argument(
+        "--auto-test",
+        action="store_true",
+        help="Run automated verification of CSV categories, manual modes, and UI",
+    )
+    args = parser.parse_args()
+
+    root = tk.Tk()
+    app = MoodSyncDesktopApp(
+        root=root,
+        camera_index=args.camera,
+        suppress_dialogs=args.auto_test,
+    )
+
+    if args.auto_test:
+        def _test_manual_categories() -> None:
+            app.category_mode_var.set("Feel Alone / Lonely")
+            app._refresh_recommendations()
+            print(
+                "[Auto-Test] Manual category 'Feel Alone / Lonely' loaded:",
+                [s["title"] for s in app.recommender.current_recommendation["songs"]],
+            )
+            app.category_mode_var.set("Motivational")
+            app._refresh_recommendations()
+            print(
+                "[Auto-Test] Manual category 'Motivational' loaded:",
+                [s["title"] for s in app.recommender.current_recommendation["songs"]],
+            )
+            app.on_close_window()
+
+        root.after(200, _test_manual_categories)
+
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

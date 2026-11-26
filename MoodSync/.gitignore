@@ -1,0 +1,30 @@
+# ============================================================================
+# MoodSync - Git Ignore Rules
+# ============================================================================
+
+# 1. Virtual Environments (never commit local environment binaries)
+venv/
+.venv/
+env/
+
+# 2. Python Bytecode and Cache Files
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# 3. macOS System Metadata Files
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# 4. IDE and Editor Settings
+.vscode/
+.idea/
+
+# 5. DeepFace Downloaded Pretrained Weights & Logs
+.deepface/
+*.onnx
+*.h5
+*.weights
+

@@ -1,0 +1,366 @@
+"""
+MoodSync - Pretrained Facial Expression Recognition Module (emotion_detector.py)
+================================================================================
+IMPORTANT SCIENTIFIC NOTE:
+This system estimates visible *facial expressions* (surface muscle movements in
+a camera frame), NOT a person's objectively verified internal emotional state.
+
+How This Module Works:
+1. Model Loading & Local Caching:
+   Uses DeepFace's pretrained ONNX emotion recognition model
+   (`facial_expression_model_weights.onnx`). On first run, the ~6 MB pretrained
+   weight file is automatically downloaded and cached locally inside
+   `assets/.deepface/weights/` so future launches load offline in milliseconds.
+2. Image Preprocessing (inside DeepFace + ONNX):
+   The cropped BGR face region is resized to 224x224 for DeepFace's pipeline,
+   converted to 1-channel grayscale, resized to 48x48 pixels, and normalized
+   into a 4D tensor `(1, 48, 48, 1)` expected by the pretrained neural network.
+3. ONNX Runtime Inference & Confidence Calculation:
+   The ONNX model outputs raw probability weights across 7 expression classes:
+   `angry`, `disgust`, `fear`, `happy`, `sad`, `surprise`, and `neutral`.
+   DeepFace normalizes each class score by dividing it by the sum of all 7
+   outputs and multiplying by 100, producing a confidence percentage (0–100%).
+4. Temporal Prediction Smoothing:
+   Single-frame predictions can flicker when a user blinks, speaks, or turns
+   their head. We maintain a sliding window (`deque`) of recent predictions and
+   compute a weighted majority vote so the displayed expression stays stable.
+"""
+
+# ============================================================================
+# SECTION 1: IMPORTS AND DEEPFACE ENVIRONMENT CONFIGURATION
+# ============================================================================
+
+import os
+from collections import Counter, deque
+from typing import Any, Deque, Dict, List, Optional, Tuple
+import numpy as np
+import requests
+
+# Force DeepFace to use its lightweight, Apple-Silicon-native ONNX Runtime backend
+os.environ.setdefault("DEEPFACE_BACKEND", "onnx")
+
+# Configure `DEEPFACE_HOME` to point to our project's `assets/` directory so
+# pretrained weights are cached locally inside `MoodSync/assets/.deepface/weights/`.
+PROJECT_ROOT_DIR: str = os.path.dirname(os.path.abspath(__file__))
+LOCAL_CACHE_ROOT: str = os.path.join(PROJECT_ROOT_DIR, "assets")
+LOCAL_WEIGHTS_DIR: str = os.path.join(LOCAL_CACHE_ROOT, ".deepface", "weights")
+os.makedirs(LOCAL_WEIGHTS_DIR, exist_ok=True)
+os.environ["DEEPFACE_HOME"] = LOCAL_CACHE_ROOT
+
+from deepface import DeepFace
+from deepface.commons import backend_utils
+from deepface.modules import modeling
+
+
+# ============================================================================
+# SECTION 2: EXPRESSION CATEGORIES, WEIGHT URLS, AND UI COLORS
+# ============================================================================
+
+# The 7 facial expression categories recognized by DeepFace's pretrained model
+EXPRESSION_CATEGORIES: Tuple[str, ...] = (
+    "angry",
+    "disgust",
+    "fear",
+    "happy",
+    "sad",
+    "surprise",
+    "neutral",
+)
+
+# Filename and official mirror URLs for DeepFace's pretrained ONNX emotion model
+ONNX_WEIGHTS_FILENAME: str = "facial_expression_model_weights.onnx"
+PRETRAINED_WEIGHT_URLS: Tuple[str, ...] = (
+    "https://huggingface.co/serengil/deepface/resolve/main/facial_expression_model_weights.onnx",
+    "https://github.com/serengil/deepface_models/releases/download/v1.0/facial_expression_model_weights.onnx",
+)
+
+# OpenCV BGR (Blue, Green, Red) color palette for each detected facial expression
+EXPRESSION_BGR_COLORS: Dict[str, Tuple[int, int, int]] = {
+    "happy": (0, 215, 255),      # Warm Gold
+    "sad": (235, 140, 65),       # Soft Ocean Blue
+    "angry": (65, 65, 240),      # Crimson Red
+    "surprise": (255, 210, 0),   # Bright Cyan
+    "fear": (200, 110, 255),     # Lavender Purple
+    "disgust": (85, 195, 120),   # Forest Green
+    "neutral": (210, 210, 210),  # Neutral Silver
+}
+
+
+# ============================================================================
+# SECTION 3: EMOTION DETECTOR CLASS & AUTOMATIC MODEL WEIGHT CACHING
+# ============================================================================
+
+# EmotionDetector manages automatic weight caching, ONNX model loading,
+# periodic frame inference, confidence extraction, and temporal smoothing.
+class EmotionDetector:
+    """
+    Pretrained facial-expression recognizer powered by DeepFace and ONNX Runtime.
+    Estimates 7 facial expressions from cropped face images without any CNN training.
+    """
+
+    # Initializes the emotion detector, ensures pretrained ONNX weights are cached
+    # locally, loads the model into memory, and sets up the smoothing buffers.
+    def __init__(self, smoothing_window_size: int = 5) -> None:
+        # Store the active DeepFace computation engine name (expected: 'onnx')
+        self.active_backend: str = backend_utils.get_backend_engine()
+
+        # Full path where the pretrained ONNX model file is cached on disk
+        self.cached_weights_path: str = os.path.join(
+            LOCAL_WEIGHTS_DIR, ONNX_WEIGHTS_FILENAME
+        )
+
+        # Flag tracking whether the pretrained ONNX model loaded without error
+        self.model_ready: bool = False
+        self.model_error_message: str = ""
+
+        # Number of recent inference frames used to smooth out expression flickering.
+        # Why smoothing is necessary: A single frame might catch a mid-blink or
+        # mouth movement while talking. Averaging across the last 5 analyzed frames
+        # ensures only genuine, sustained expressions update the display.
+        self.smoothing_window_size: int = max(1, smoothing_window_size)
+
+        # Sliding-window queues storing recent expressions and their confidence scores
+        self.recent_expressions: Deque[str] = deque(maxlen=self.smoothing_window_size)
+        self.recent_score_vectors: Deque[Dict[str, float]] = deque(
+            maxlen=self.smoothing_window_size
+        )
+
+        # Load (and download if missing) the pretrained DeepFace Emotion model
+        self._initialize_pretrained_model()
+
+    # ========================================================================
+    # SECTION 4: MODEL LOADING & AUTOMATIC WEIGHT DOWNLOADING
+    # ========================================================================
+
+    # Ensures the pretrained `.onnx` weights exist in `assets/.deepface/weights/`
+    # and warms up DeepFace's singleton Emotion model in ONNX Runtime.
+    def _initialize_pretrained_model(self) -> None:
+        """
+        Download pretrained emotion weights if not cached locally, then build the ONNX session.
+        """
+        try:
+            # Step 1: Check if the pretrained ONNX weight file is already cached on disk.
+            # We also verify file size (> 1 MB) so an incomplete download is never used.
+            if (
+                not os.path.isfile(self.cached_weights_path)
+                or os.path.getsize(self.cached_weights_path) < 1_000_000
+            ):
+                self._download_pretrained_weights()
+
+            # Step 2: Build and cache DeepFace's pretrained Emotion model in memory
+            modeling.build_model(task="facial_attribute", model_name="Emotion")
+            self.model_ready = True
+            print(
+                f"[EmotionDetector] Pretrained Emotion model loaded "
+                f"(Backend: {self.active_backend.upper()}, Cache: {self.cached_weights_path})"
+            )
+
+        except Exception as load_error:
+            self.model_ready = False
+            self.model_error_message = str(load_error)
+            print(f"[EmotionDetector Error] Could not load emotion model: {load_error}")
+
+    # Downloads `facial_expression_model_weights.onnx` from the official DeepFace
+    # HuggingFace / GitHub mirrors with a fast streaming timeout and atomic file save.
+    def _download_pretrained_weights(self) -> None:
+        """
+        Download DeepFace's pretrained ONNX emotion weights into the local cache directory.
+        """
+        temp_download_path = self.cached_weights_path + ".part"
+        last_exception: Optional[Exception] = None
+
+        for source_url in PRETRAINED_WEIGHT_URLS:
+            try:
+                print(
+                    f"[EmotionDetector] Downloading pretrained weights from:\n  {source_url}"
+                )
+                with requests.get(source_url, stream=True, timeout=20) as response:
+                    response.raise_for_status()
+                    with open(temp_download_path, "wb") as weight_file:
+                        for data_chunk in response.iter_content(chunk_size=65536):
+                            if data_chunk:
+                                weight_file.write(data_chunk)
+
+                # Atomically rename `.part` file to `.onnx` once download is complete
+                os.replace(temp_download_path, self.cached_weights_path)
+                print(
+                    f"[EmotionDetector] Cached weights locally at: {self.cached_weights_path}"
+                )
+                return
+
+            except Exception as download_error:
+                last_exception = download_error
+                if os.path.isfile(temp_download_path):
+                    os.remove(temp_download_path)
+                print(
+                    f"[EmotionDetector Warning] Mirror failed ({download_error}), trying next..."
+                )
+
+        raise RuntimeError(
+            f"Failed to download pretrained emotion weights: {last_exception}"
+        )
+
+    # ========================================================================
+    # SECTION 5: FACIAL EXPRESSION INFERENCE & CONFIDENCE CALCULATION
+    # ========================================================================
+
+    # Runs a cropped BGR face image through DeepFace's pretrained Emotion model,
+    # extracts confidence percentages for all 7 expressions, and applies smoothing.
+    def recognize_expression(
+        self,
+        cropped_face_bgr: np.ndarray,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Estimate the facial expression from a cropped BGR face image.
+
+        How Preprocessing & Confidence Work:
+        1. `DeepFace.analyze(..., actions=['emotion'], detector_backend='skip')`
+           resizes the cropped BGR face to 224x224, converts it to grayscale,
+           and resizes to 48x48 pixels for the pretrained ONNX network.
+        2. The ONNX network outputs 7 raw activation scores (one per expression).
+        3. DeepFace computes each expression's confidence percentage as:
+              confidence_% = 100.0 * (score_i / sum_of_all_7_scores)
+           so all 7 percentages add up to 100%.
+
+        Args:
+            cropped_face_bgr: Cropped BGR face array from `FaceDetector`.
+
+        Returns:
+            Dictionary containing:
+              - 'raw_expression' (str): Single-frame top expression.
+              - 'raw_confidence' (float): Single-frame top confidence (0–100%).
+              - 'smoothed_expression' (str): Stabilized expression across recent frames.
+              - 'smoothed_confidence' (float): Averaged confidence for the smoothed expression.
+              - 'all_scores' (dict): Confidence percentages for all 7 expressions.
+            Returns `None` if the input image is invalid or inference fails.
+        """
+        # Guard against empty face crops or uninitialized model
+        if cropped_face_bgr is None or cropped_face_bgr.size == 0:
+            return None
+
+        if not self.model_ready:
+            return None
+
+        try:
+            # Run DeepFace emotion inference.
+            # Setting `detector_backend="skip"` and `enforce_detection=False` tells
+            # DeepFace that `FaceDetector` already located and cropped the face,
+            # avoiding redundant face detection and keeping frame rates high.
+            analysis_results = DeepFace.analyze(
+                img_path=cropped_face_bgr,
+                actions=["emotion"],
+                detector_backend="skip",
+                enforce_detection=False,
+                align=False,
+                silent=True,
+            )
+
+            # DeepFace returns a list of dictionaries (one per face); unpack index 0
+            face_result: Dict[str, Any] = (
+                analysis_results[0]
+                if isinstance(analysis_results, list)
+                else analysis_results
+            )
+
+            # Extract the 7 expression confidence percentages (0.0 to 100.0)
+            raw_emotion_dict: Dict[str, Any] = face_result.get("emotion", {})
+            expression_scores: Dict[str, float] = {
+                category: round(float(raw_emotion_dict.get(category, 0.0)), 2)
+                for category in EXPRESSION_CATEGORIES
+            }
+
+            # Single-frame dominant expression and its confidence score
+            raw_dominant_expression: str = str(
+                face_result.get("dominant_emotion", "neutral")
+            ).lower()
+            raw_confidence_pct: float = expression_scores.get(
+                raw_dominant_expression, 0.0
+            )
+
+            # Smooth the prediction across our sliding window of recent frames
+            smoothed_expression, smoothed_confidence = self._compute_smoothed_prediction(
+                latest_expression=raw_dominant_expression,
+                latest_scores=expression_scores,
+            )
+
+            return {
+                "raw_expression": raw_dominant_expression,
+                "raw_confidence": raw_confidence_pct,
+                "smoothed_expression": smoothed_expression,
+                "smoothed_confidence": smoothed_confidence,
+                "all_scores": expression_scores,
+                "backend": self.active_backend,
+            }
+
+        except Exception as inference_error:
+            print(f"[EmotionDetector Warning] Frame inference error: {inference_error}")
+            return None
+
+    # ========================================================================
+    # SECTION 6: TEMPORAL PREDICTION SMOOTHING LOGIC
+    # ========================================================================
+
+    # Combines the last N probability vectors and discrete labels so momentary
+    # facial movements (blinking, talking) do not cause rapid UI flickering.
+    def _compute_smoothed_prediction(
+        self,
+        latest_expression: str,
+        latest_scores: Dict[str, float],
+    ) -> Tuple[str, float]:
+        """
+        Smooth recent expression predictions using sliding-window probability averaging
+        and majority voting.
+
+        Returns:
+            Tuple of (smoothed_expression_label, smoothed_confidence_percentage).
+        """
+        self.recent_expressions.append(latest_expression)
+        self.recent_score_vectors.append(latest_scores)
+
+        # Average each expression's confidence score across all frames in the window.
+        # Averaging probabilities is even more stable than simple label counting
+        # because a high-confidence prediction (e.g., 95% happy) outweighs a weak
+        # borderline frame (e.g., 28% neutral, 26% happy).
+        window_length = len(self.recent_score_vectors)
+        averaged_scores: Dict[str, float] = {}
+
+        for category in EXPRESSION_CATEGORIES:
+            total_category_score = sum(
+                frame_scores.get(category, 0.0)
+                for frame_scores in self.recent_score_vectors
+            )
+            averaged_scores[category] = total_category_score / window_length
+
+        # Also count discrete label frequency in the window
+        label_counts = Counter(self.recent_expressions)
+        majority_label, majority_count = label_counts.most_common(1)[0]
+
+        # Pick the expression with the highest window-averaged probability, or
+        # use the majority-vote label if it holds a clear majority of recent frames.
+        top_averaged_expression = max(averaged_scores, key=averaged_scores.get)
+        if majority_count > window_length // 2:
+            smoothed_expression = majority_label
+        else:
+            smoothed_expression = top_averaged_expression
+
+        smoothed_confidence = round(averaged_scores.get(smoothed_expression, 0.0), 1)
+        return smoothed_expression, smoothed_confidence
+
+    # Clears the smoothing history whenever no face is detected in the webcam frame
+    # so stale predictions from an earlier face do not carry over.
+    def clear_smoothing_history(self) -> None:
+        """
+        Reset the sliding window when the user leaves the camera view.
+        """
+        self.recent_expressions.clear()
+        self.recent_score_vectors.clear()
+
+    # Returns the BGR color tuple corresponding to an expression name.
+    @staticmethod
+    def get_expression_color(expression_label: str) -> Tuple[int, int, int]:
+        """
+        Return the OpenCV BGR color tuple for a given expression category.
+        """
+        return EXPRESSION_BGR_COLORS.get(
+            expression_label.strip().lower(), (210, 210, 210)
+        )
